@@ -15,6 +15,7 @@ local server = {
   ready = false,
   cmd_path = nil,
   resp_path = nil,
+  pid = nil,
   pending = {},
   next_id = 1,
   startup_queue = {},
@@ -41,15 +42,30 @@ local function save_artifact(subdir, filename, content)
   return path
 end
 
-local function stop_server()
+-- Kill the server process by PID (SIGTERM first so it can close Chromium
+-- cleanly via its signal handler, SIGKILL as a fallback for stragglers).
+-- Falls back to the in-band close command if the pid is unknown.
+local function kill_server()
+  if server.pid then
+    maki.fn.jobstart(string.format("kill -TERM %d 2>/dev/null; exit 0", server.pid))
+    -- Give the server a moment to close the browser, then force-kill if needed.
+    maki.fn.jobstart(string.format("(sleep 2 && kill -KILL %d) 2>/dev/null &", server.pid))
+    server.pid = nil
+    return
+  end
   if server.cmd_path then
     local cmd = maki.json.encode({ id = "close_force", tool = "close" })
     local escaped = cmd:gsub("'", "'\\''")
     maki.fn.jobstart(string.format("echo '%s' >> '%s'", escaped, server.cmd_path))
   end
+end
+
+local function stop_server()
+  kill_server()
   server.ready = false
   server.cmd_path = nil
   server.resp_path = nil
+  server.pid = nil
   server.pending = {}
 end
 
@@ -207,6 +223,10 @@ const handlers = {
       }
     } else {
       browser = await chromium.launch({ headless: params.headless !== false });
+      browser.on("disconnected", function() {
+        browser = null; context = null; page = null;
+        cleanupAndExit(0);
+      });
       context = await browser.newContext();
       page = await context.newPage();
     }
@@ -291,8 +311,10 @@ const handlers = {
 var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "maki-browser-"));
 var cmdPath = path.join(tmpDir, "cmd.jsonl");
 var respPath = path.join(tmpDir, "resp.jsonl");
+var pidPath = path.join(tmpDir, "pid");
 fs.writeFileSync(cmdPath, "");
 fs.writeFileSync(respPath, "");
+fs.writeFileSync(pidPath, process.pid + "\n");
 function send(msg) { fs.appendFileSync(respPath, JSON.stringify(msg) + "\n"); }
 process.stdout.write(tmpDir + "\n");
 process.stdout.write(cmdPath + "\n");
@@ -308,6 +330,7 @@ async function handleCommand(line) {
     if (result.error) send({ id: msg.id, error: result.error });
     else send({ id: msg.id, result: result });
   } catch (err) { send({ id: msg.id, error: err.message }); }
+  if (msg.tool === "close") { process.exit(0); }
 }
 function pollCommands() {
   try {
@@ -322,11 +345,13 @@ function pollCommands() {
   setTimeout(pollCommands, 50);
 }
 setTimeout(pollCommands, 200);
-process.on("SIGTERM", async function() {
-  await handlers.close();
-  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
-  process.exit(0);
-});
+function cleanupAndExit(code) {
+  handlers.close();
+  setTimeout(function() { process.exit(code == null ? 0 : code); }, 150);
+}
+process.on("SIGTERM", function() { cleanupAndExit(0); });
+process.on("SIGHUP", function() { cleanupAndExit(0); });
+process.on("uncaughtException", function() { cleanupAndExit(1); });
 process.on("exit", function() {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
 });]=])
@@ -346,6 +371,11 @@ process.on("exit", function() {
     if #parts >= 3 then
       server.cmd_path = parts[2]
       server.resp_path = parts[3]
+      local pid_data, _ = maki.fs.read(maki.fs.joinpath(parts[1], "pid"))
+      if pid_data then
+        local pid = pid_data:match("(%d+)")
+        if pid then server.pid = tonumber(pid) end
+      end
       local q = server.startup_queue
       server.startup_queue = {}
       for _, fn in ipairs(q) do fn() end

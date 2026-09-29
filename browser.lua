@@ -10,20 +10,45 @@ local opts = maki.api.register_options(output_limits.extend({
 local NOT_INSTALLED_MSG = "Playwright not found. Install with: npm install playwright && npx playwright install chromium"
 local NO_BROWSER_MSG = "Browser not launched. Use browser_launch first."
 
--- Server state — the process is a detached OS background job, not tracked by maki's job system.
+-- Server state. The server is started with 'exec' and NO trailing '&', so the
+-- tracked job pid IS the node process (see ensure_server).
 local server = {
   ready = false,
   cmd_path = nil,
   resp_path = nil,
   pid = nil,
+  job_id = nil,
+  stdout_log = nil,
   pending = {},
   next_id = 1,
   startup_queue = {},
   base_dir = nil,
 }
 
+-- A server is "running" only if the flag is set AND the process is actually
+-- alive. Trusting the flag alone wedged the plugin: if the server died (timeout,
+-- crash, external kill) without stop_server() running, ready stayed true forever,
+-- ensure_server() short-circuited and every later call wrote into a dead
+-- cmd.jsonl and hung until timeout.
+--
+-- IMPORTANT: this is a READ-ONLY predicate with NO side effects. An earlier
+-- version called stop_server() here to "reset" state, which killed a HEALTHY
+-- server (SIGTERM + delayed SIGKILL) whenever the liveness probe misfired --
+-- it left a SIGKILLed server and an orphaned tmpDir after a successful launch.
+-- Recovery is handled by ensure_server()/callers instead.
+local function server_alive(pid)
+  if not pid then return false end
+  local id = maki.fn.jobstart(string.format("kill -0 %d 2>/dev/null", pid))
+  local res = maki.fn.jobwait(id, 500)
+  -- Only a definite non-zero exit means dead. A nil result (jobwait timed out
+  -- or maki could not run it) must NOT be treated as death, or we kill live servers.
+  return not (res and res.exit_code ~= 0)
+end
+
 local function server_running()
-  return server.ready
+  if not server.ready then return false end
+  local a = server_alive(server.pid)
+  return a
 end
 
 local function artifact_dir()
@@ -45,12 +70,22 @@ end
 -- Kill the server process by PID (SIGTERM first so it can close Chromium
 -- cleanly via its signal handler, SIGKILL as a fallback for stragglers).
 -- Falls back to the in-band close command if the pid is unknown.
+-- All three paths are scoped to THIS instance (own pid / own job id / own
+-- cmd.jsonl) — never path-based, so other maki instances are never touched.
 local function kill_server()
   if server.pid then
     maki.fn.jobstart(string.format("kill -TERM %d 2>/dev/null; exit 0", server.pid))
     -- Give the server a moment to close the browser, then force-kill if needed.
     maki.fn.jobstart(string.format("(sleep 2 && kill -KILL %d) 2>/dev/null &", server.pid))
     server.pid = nil
+    server.job_id = nil
+    return
+  end
+  -- No pid (read_setup never parsed stdout, e.g. failed/slow startup). We own
+  -- this job id, so jobstop reaps it directly instead of leaking a PPID 1 node.
+  if server.job_id then
+    maki.fn.jobstop(server.job_id)
+    server.job_id = nil
     return
   end
   if server.cmd_path then
@@ -60,13 +95,19 @@ local function kill_server()
   end
 end
 
-local function stop_server()
+function stop_server()
   kill_server()
   server.ready = false
   server.cmd_path = nil
   server.resp_path = nil
   server.pid = nil
+  server.job_id = nil
   server.pending = {}
+  -- Drop this launch's stdout log so a later read_setup can never pick it up.
+  if server.stdout_log then
+    maki.fs.rm(server.stdout_log)
+    server.stdout_log = nil
+  end
 end
 
 -- Start a short-lived keep-alive job. The runtime kills handlers that return
@@ -153,7 +194,15 @@ local function dispatch(input, ctx, tool, params, f)
 end
 
 local function ensure_server()
-  if server_running() then return nil end
+  if server_running() then
+    return nil
+  end
+
+  -- If we believed a server was running but it is gone, clear the stale IPC
+  -- paths/pid so the relaunch below does not write into a dead cmd.jsonl.
+  -- kill_server() here is safe: it only SIGTERMs server.pid, and we have just
+  -- established that pid is not alive (a no-op), then drops the handles.
+  if server.ready then stop_server() end
 
   if maki.fn.executable(opts.cmd) ~= 1 then
     return "Node.js not found. Please install Node.js to use browser tools."
@@ -182,6 +231,11 @@ let context = null;
 let page = null;
 let networkLog = [];
 let consoleLog = [];
+let downloads = [];          // [{ seq, filename, url, path, bytes, error }]
+let downloadSeq = 0;
+let navigations = [];        // main-frame URLs, in order
+let pendingRequests = new Map();  // request object -> networkLog entry
+let collectorsAttached = false;  // are the page listeners registered for the current page?
 let cmdOffset = 0;
 async function collectBody(response) {
   try {
@@ -191,18 +245,66 @@ async function collectBody(response) {
 }
 function startNetworkCollection() {
   networkLog = [];
+  pendingRequests = new Map();
   page.on("request", (req) => {
     const entry = { method: req.method(), url: req.url(), resourceType: req.resourceType(), status: null, body: null };
     networkLog.push(entry);
-    page.on("response", async (res) => {
-      if (res.request() === req) {
-        entry.status = res.status();
-        if (res.request().resourceType() === "xhr" || res.request().resourceType() === "fetch") {
-          try { entry.body = await collectBody(res); } catch {}
-        }
-      }
-    });
+    pendingRequests.set(req, entry);
   });
+  // A single response listener for the whole context. Registering one listener
+  // per request (the previous design) leaked a listener per request and made
+  // every listener scan every future response.
+  page.on("response", async (res) => {
+    const req = res.request();
+    const entry = pendingRequests.get(req);
+    if (!entry) return;
+    entry.status = res.status();
+    pendingRequests.delete(req);
+    if (req.resourceType() === "xhr" || req.resourceType() === "fetch") {
+      try { entry.body = await collectBody(res); } catch {}
+    }
+  });
+}
+function startDownloadCollection() {
+  downloads = [];
+  downloadSeq = 0;
+  navigations = [];
+  page.on("download", async (d) => {
+    const rec = {
+      seq: ++downloadSeq,
+      filename: d.suggestedFilename(),
+      url: d.url ? d.url() : null,
+      path: null, bytes: null, error: null,
+    };
+    // Push before awaiting: the record must exist the instant the click returns.
+    downloads.push(rec);
+    try {
+      const p = await d.path();          // resolves once the download completes
+      rec.path = p;
+      try { rec.bytes = fs.statSync(p).size; } catch (e) { rec.error = "stat failed: " + e.message; }
+    } catch (e) {
+      rec.error = "download failed: " + e.message;
+    }
+    if (d.failure) { try { rec.failure = await d.failure(); } catch (e) {} }
+  });
+  page.on("framenavigated", (f) => {
+    if (f === page.mainFrame()) navigations.push(f.url());
+  });
+}
+async function waitForDownloadsSince(seq, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 2000);
+  // The "download" event (and therefore the record push) is dispatched
+  // asynchronously by Playwright, so it can land after click() resolves. Wait for
+  // the first record to appear, then wait for each one to finish resolving.
+  while (Date.now() < deadline) {
+    const started = downloads.filter(function(d) { return d.seq > seq; });
+    if (started.length > 0) {
+      const unresolved = started.filter(function(d) { return d.path === null && !d.error; });
+      if (unresolved.length === 0) break;
+    }
+    await new Promise(function(r) { setTimeout(r, 25); });
+  }
+  return downloads.filter(function(d) { return d.seq > seq; });
 }
 function startConsoleCollection() {
   consoleLog = [];
@@ -217,31 +319,59 @@ const handlers = {
     if (browser) {
       if (params.reset_state) {
         await context.close();
-        context = await browser.newContext();
+        context = await browser.newContext({ acceptDownloads: true });
         page = await context.newPage();
         networkLog = []; consoleLog = [];
+        // New page: its listeners are gone with the old one, so re-register.
+        collectorsAttached = false;
       }
     } else {
       browser = await chromium.launch({ headless: params.headless !== false });
       browser.on("disconnected", function() {
         browser = null; context = null; page = null;
+        collectorsAttached = false;
         cleanupAndExit(0);
       });
-      context = await browser.newContext();
+      // acceptDownloads is explicit and deliberate (it is the default anyway).
+      context = await browser.newContext({ acceptDownloads: true });
       page = await context.newPage();
+      collectorsAttached = false;
     }
     if (params.viewport_width || params.viewport_height) {
       await page.setViewportSize({ width: params.viewport_width || 1280, height: params.viewport_height || 720 });
     }
-    startNetworkCollection(); startConsoleCollection();
+    // Re-registering listeners on every launch would attach duplicates to the same
+    // page: each extra "download" listener pushes its own copy of the same download
+    // (and every extra network/console listener duplicates its entries too). Only
+    // attach once per page.
+    if (!collectorsAttached) {
+      startNetworkCollection(); startConsoleCollection(); startDownloadCollection();
+      collectorsAttached = true;
+    }
     await page.goto(params.url, { waitUntil: "domcontentloaded" });
     return { title: await page.title(), url: page.url() };
   },
   async click(params) {
     if (!page) return { error: "browser not launched" };
+    const before = downloadSeq, navBefore = navigations.length;
     await page.locator(params.selector).click({ timeout: params.timeout || DEFAULT_TIMEOUT });
-    var ec = consoleLog.filter(function(e) { return e.level === "error"; }).length;
-    return { url: page.url(), networkRequests: networkLog.length, consoleErrors: ec > 0 ? ec + " console errors" : "none" };
+    const ec = consoleLog.filter(function(e) { return e.level === "error"; }).length;
+    // The download event is dispatched asynchronously, so it may not have landed
+    // yet; always wait a short bounded time for one to appear and settle.
+    const newDownloads = await waitForDownloadsSince(before, 2000);
+    return {
+      url: page.url(),
+      networkRequests: networkLog.length,
+      consoleErrors: ec > 0 ? ec + " console errors" : "none",
+      downloads: newDownloads,
+      navigationCount: navigations.length - navBefore,
+      lastNavigation: navigations.length > 0 ? navigations[navigations.length - 1] : null,
+    };
+  },
+  async downloads(params) {
+    const list = downloads.slice();
+    if (params.clear) { downloads = []; downloadSeq = 0; }
+    return { downloads: list };
   },
   async fill(params) {
     if (!page) return { error: "browser not launched" };
@@ -303,9 +433,11 @@ const handlers = {
     return { image: buf.toString("base64"), media_type: "image/png" };
   },
   async close() {
+    // Playwright deletes saved downloads when the browser closes — warn first.
+    const files = downloads.map(function(d) { return d.path || d.filename; });
     if (context) { await context.close().catch(function() {}); context = null; page = null; }
     if (browser) { await browser.close().catch(function() {}); browser = null; }
-    return { closed: true };
+    return { closed: true, downloads: files };
   },
 };
 var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "maki-browser-"));
@@ -330,7 +462,11 @@ async function handleCommand(line) {
     if (result.error) send({ id: msg.id, error: result.error });
     else send({ id: msg.id, result: result });
   } catch (err) { send({ id: msg.id, error: err.message }); }
-  if (msg.tool === "close") { process.exit(0); }
+  // Grace period before exiting: the client polls resp.jsonl on an interval, and
+  // process.on("exit") deletes tmpDir (including resp.jsonl). Exiting immediately
+  // made the close response unreadable — the file was gone before the next poll.
+  // Stay alive long enough for at least one poll cycle to pick the response up.
+  if (msg.tool === "close") { setTimeout(function() { process.exit(0); }, 1000); }
 }
 function pollCommands() {
   try {
@@ -356,12 +492,31 @@ process.on("exit", function() {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
 });]=])
 
-  local cmd = opts.cmd .. " " .. server_path .. " > /tmp/maki-browser-stdout.log 2>/tmp/maki-browser-stderr.log &"
-  local start_id = maki.fn.jobstart(cmd)
-  maki.fn.jobwait(start_id, 2000)
+  -- 'exec' so the shell REPLACES itself with node: the tracked job pid *is* the
+  -- server, so jobstop/signals reap it directly.
+  --   - With a trailing '&' node is reparented to launchd (PPID 1) and job
+  --     control can never reach it.
+  --   - Without 'exec' the tracked pid is only the parent shell, which does NOT
+  --     forward signals; killing it orphans node to PPID 1.
+  --
+  -- IMPORTANT: the stdout log path is UNIQUE PER LAUNCH. It used to be a fixed
+  -- path (/tmp/maki-browser-stdout.log). After browser_close, that file still
+  -- held the PREVIOUS session's 3 lines, so a relaunch's read_setup() parsed the
+  -- stale paths, exited immediately pointing at the old (now deleted) tmpdir,
+  -- and the launch command was appended to a dead cmd.jsonl -> 10s hang.
+  -- A unique path guarantees any content read belongs to THIS launch.
+  server.stdout_log = string.format("/tmp/maki-browser-stdout-%d-%d.log", os.time(), server.next_id)
+  local cmd = "exec " .. opts.cmd .. " " .. server_path
+    .. " > " .. server.stdout_log .. " 2>/tmp/maki-browser-stderr.log"
+  -- scope="plugin": the DEFAULT scope is "task", which ends the job with the
+  -- current call -- maki would SIGKILL the server the moment browser_launch's
+  -- handler returned, killing it immediately after a successful launch.
+  -- "plugin" keeps it alive until the plugin unloads/reloads, which is exactly
+  -- the server's intended lifetime, and lets jobstop/job_id reaping still work.
+  server.job_id = maki.fn.jobstart(cmd, { scope = "plugin" })
 
   local function read_setup()
-    local stdout, _ = maki.fs.read("/tmp/maki-browser-stdout.log")
+    local stdout, _ = maki.fs.read(server.stdout_log)
     if not stdout then return end
     local parts = {}
     for line in stdout:gmatch("[^\n]+") do
@@ -369,13 +524,18 @@ process.on("exit", function() {
       if #parts >= 3 then break end
     end
     if #parts >= 3 then
+      -- Guard against accepting a stale/partial read: the referenced tmpdir and
+      -- its pid file must actually exist before we adopt these IPC paths.
+      local pid_file = maki.fs.joinpath(parts[1], "pid")
+      local pid_data, _ = maki.fs.read(pid_file)
+      if not pid_data then
+        return
+      end
+      local pid = pid_data:match("(%d+)")
+      if not pid then return end
       server.cmd_path = parts[2]
       server.resp_path = parts[3]
-      local pid_data, _ = maki.fs.read(maki.fs.joinpath(parts[1], "pid"))
-      if pid_data then
-        local pid = pid_data:match("(%d+)")
-        if pid then server.pid = tonumber(pid) end
-      end
+      server.pid = tonumber(pid)
       local q = server.startup_queue
       server.startup_queue = {}
       for _, fn in ipairs(q) do fn() end
@@ -390,7 +550,9 @@ process.on("exit", function() {
     waited = waited + 200
   end
 
-  if not server.cmd_path then return "Playwright server failed to start" end
+  if not server.cmd_path then
+    return "Playwright server failed to start"
+  end
 
   server.ready = true
   return nil
@@ -443,19 +605,46 @@ Call this before any other browser tools. By default, browser state (cookies, lo
 maki.api.register_tool({
   name = "browser_click",
   kind = "browser",
-  description = [[Click an element on the page specified by a CSS selector. Waits for the element to be visible and ready before clicking. Use this to trigger events like form submissions, button clicks, or navigation. Returns a summary of what happened after the click (URL, network activity, console errors).]],
+  description = [[Click an element on the page specified by a CSS selector. Waits for the element to be visible and ready before clicking. Use this to trigger events like form submissions, button clicks, or navigation. Returns a summary of what happened after the click (URL, network activity, console errors).
+
+If the click triggers a file download, the result lists the saved file(s) with filename, size and path — check this line before concluding nothing happened, because a download leaves the URL unchanged. Downloads are stored in a Playwright temp file that is deleted when the browser closes, so inspect or copy it during the session.]],
   schema = {
     type = "object", required = { "selector" }, additionalProperties = false,
     properties = {
       selector = { type = "string", description = "CSS selector for the element to click (e.g. '#submit', '.nav a', 'button')" },
-      timeout = { type = "integer", description = "Max wait time in ms for the element (default 5000)" },
+      timeout = { type = "integer", description = "Max wait time in ms for the element (default 10000)" },
     },
   },
   handler = function(input, ctx)
     return dispatch(input, ctx, "click", { selector = input.selector, timeout = input.timeout }, function(result, err, ctx)
       if err then ctx:finish({ llm_output = "error: " .. err, is_error = true }); return end
-      ctx:finish({ llm_output = string.format("Clicked %s\n  URL: %s\n  Network: %s\n  Console: %s",
-        input.selector, result.url, (result.networkRequests or 0) .. " requests", result.consoleErrors or "none") })
+      local navs = result.navigationCount or 0
+      local lines = {
+        string.format("Clicked %s", input.selector),
+        string.format("  URL: %s", result.url),
+        string.format("  Network: %s", (result.networkRequests or 0) .. " requests"),
+        string.format("  Console: %s", result.consoleErrors or "none"),
+      }
+      if navs > 0 then
+        local last = result.lastNavigation and (" (last: " .. result.lastNavigation .. ")") or ""
+        lines[#lines + 1] = string.format("  Navigations: %d%s", navs, last)
+      else
+        lines[#lines + 1] = "  Navigations: none"
+      end
+      local dls = result.downloads or {}
+      for _, d in ipairs(dls) do
+        local size = d.bytes and (" (" .. d.bytes .. " bytes)") or ""
+        local loc = d.path and ("\n    saved: " .. d.path) or ""
+        local derr = d.error and ("  [ERROR: " .. d.error .. "]") or ""
+        lines[#lines + 1] = string.format("  DOWNLOADED: %s%s%s%s", d.filename or "?", size, derr, loc)
+      end
+      local out = table.concat(lines, "\n")
+      if #dls > 0 then
+        local saved = save_artifact("downloads", os.date("%H-%M-%S") .. "_downloads.json", maki.json.encode(dls))
+        ctx:finish({ llm_output = out, written_path = saved })
+      else
+        ctx:finish({ llm_output = out })
+      end
     end)
   end,
   header = function(input) return "click " .. (input.selector or "") end,
@@ -611,6 +800,48 @@ Note: This queries the live server, so repeated calls show the same data unless 
 })
 
 maki.api.register_tool({
+  name = "browser_downloads",
+  kind = "browser",
+  description = [[List the files downloaded since browser_launch (or since the last clear=true). Each entry shows the filename, size in bytes, the saved path, and any error. Use this to confirm that a click produced a download — a download leaves the page URL unchanged, so without this list it is indistinguishable from a reload.
+
+Caveat: the saved path is a Playwright temp file that is deleted when the browser closes, so inspect or copy it during the session if it matters.]],
+  schema = {
+    type = "object", additionalProperties = false,
+    properties = {
+      clear = { type = "boolean", description = "Clear the list after returning it (default false)" },
+      max_entries = { type = "integer", description = "Max entries to return (default 20)" },
+    },
+  },
+  handler = function(input, ctx)
+    return dispatch(input, ctx, "downloads", { clear = input.clear }, function(result, err, ctx)
+      if err then ctx:finish({ llm_output = "error: " .. err, is_error = true }); return end
+      local entries = result.downloads or {}
+      local max = input.max_entries or 20
+      if #entries > max then
+        local tail = {}
+        for i = #entries - max + 1, #entries do tail[#tail + 1] = entries[i] end
+        entries = tail
+      end
+      local lines = {}
+      for _, d in ipairs(entries) do
+        local size = d.bytes and (" (" .. d.bytes .. " bytes)") or " (size unknown)"
+        local derr = d.error and ("  [ERROR: " .. d.error .. "]") or ""
+        lines[#lines + 1] = string.format("  %s%s%s\n    saved: %s", d.filename or "?", size, derr, d.path or "(not saved)")
+      end
+      local text = #entries > 0 and table.concat(lines, "\n") or "(no downloads)"
+      local llm_output = string.format("%d downloads:\n%s", #entries, text)
+      if #entries > 0 then
+        local saved = save_artifact("downloads", os.date("%H-%M-%S") .. "_downloads.json", maki.json.encode(entries))
+        ctx:finish({ llm_output = llm_output, written_path = saved })
+      else
+        ctx:finish({ llm_output = llm_output })
+      end
+    end)
+  end,
+  header = function(input) return "downloads" end,
+})
+
+maki.api.register_tool({
   name = "browser_console_log",
   kind = "browser",
   description = [[View the browser console log since browser_launch or last clear. Use this to check for JavaScript errors, debug log messages, or warnings. Filter by level to focus on errors only.]],
@@ -675,13 +906,22 @@ maki.api.register_tool({
 maki.api.register_tool({
   name = "browser_close",
   kind = "browser",
-  description = [[Close the browser window and stop the Playwright server. Use this at the end of a testing session. All state is lost. Call browser_launch to start a fresh session later.]],
+  description = [[Close the browser window and stop the Playwright server. Use this at the end of a testing session. All state is lost. Call browser_launch to start a fresh session later. Any files downloaded during the session are deleted with the browser, so copy anything you still need before closing.]],
   schema = { type = "object", additionalProperties = false, properties = {} },
   handler = function(input, ctx)
     if server_running() then
-      send_command("close", {}, function(_, _)
+      send_command("close", {}, function(result, _)
+        local files = (result and result.downloads) or {}
+        local msg = "Browser closed."
+        if #files > 0 then
+          msg = msg .. string.format(" %d downloaded file(s) were deleted with the browser:\n  %s",
+            #files, table.concat(files, "\n  "))
+        end
+        -- Finish the tool call BEFORE tearing down server state: stop_server()
+        -- nils cmd_path/resp_path and clears pending, so finishing afterwards
+        -- risked losing the response if teardown interleaved with the poll loop.
+        ctx:finish({ llm_output = msg })
         stop_server()
-        ctx:finish({ llm_output = "Browser closed." })
       end)
       ensure_keepalive()
       return nil
